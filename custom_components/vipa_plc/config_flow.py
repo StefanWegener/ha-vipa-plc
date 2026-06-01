@@ -218,9 +218,9 @@ class VipaPlcOptionsFlow(OptionsFlow):
     def _ensure_loaded(self) -> None:
         """Load entity list from config_entry options (lazy, once)."""
         if not self._initialized:
-            self._entities = list(
-                self.config_entry.options.get(CONF_ENTITIES, [])
-            )
+            self._entities = [
+                dict(e) for e in self.config_entry.options.get(CONF_ENTITIES, [])
+            ]
             self._initialized = True
             _LOGGER.debug(
                 "OptionsFlow loaded %d entities from config_entry options",
