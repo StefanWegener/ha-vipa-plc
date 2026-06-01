@@ -10,6 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
@@ -49,7 +50,7 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class VipaSwitch(CoordinatorEntity[VipaPlcCoordinator], SwitchEntity):
+class VipaSwitch(CoordinatorEntity[VipaPlcCoordinator], SwitchEntity, RestoreEntity):
     """A switch entity that sends ON/OFF impulses to the PLC.
 
     If address_state is configured, the switch reads its state from the PLC
@@ -80,6 +81,15 @@ class VipaSwitch(CoordinatorEntity[VipaPlcCoordinator], SwitchEntity):
         # Optimistic mode when no state address is configured
         self._attr_assumed_state = self._address_state is None
         self._optimistic_state: bool = False
+
+    async def async_added_to_hass(self) -> None:
+        """Restore last known state on startup (optimistic mode only)."""
+        await super().async_added_to_hass()
+        if self._address_state is not None:
+            return
+        last_state = await self.async_get_last_state()
+        if last_state is not None:
+            self._optimistic_state = last_state.state == "on"
 
     @property
     def device_info(self) -> DeviceInfo:
