@@ -15,6 +15,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import (
     CONF_ADDRESS_CLOSE,
@@ -56,7 +57,7 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class VipaCover(CoverEntity):
+class VipaCover(CoverEntity, RestoreEntity):
     """A cover entity that sends open/close/stop impulses to the PLC.
 
     Operates in optimistic mode. If travel_time_down and travel_time_up are
@@ -106,6 +107,33 @@ class VipaCover(CoverEntity):
         self._travel_start_time: float | None = None
         self._travel_direction: str | None = None  # "open" | "close"
         self._travel_start_position: int | None = None
+
+    # ------------------------------------------------------------------
+    # Restore state after restart / reload
+    # ------------------------------------------------------------------
+
+    async def async_added_to_hass(self) -> None:
+        """Restore last known cover state on startup."""
+        await super().async_added_to_hass()
+        last_state = await self.async_get_last_state()
+        if last_state is None:
+            return
+
+        # Restore position (for covers with travel times)
+        if self._has_travel_times:
+            pos = last_state.attributes.get("current_position")
+            if pos is not None:
+                self._current_position = int(pos)
+
+        # Restore open/closed state
+        if last_state.state == "closed":
+            self._optimistic_is_closed = True
+            if self._has_travel_times and self._current_position is None:
+                self._current_position = 0
+        elif last_state.state == "open":
+            self._optimistic_is_closed = False
+            if self._has_travel_times and self._current_position is None:
+                self._current_position = 100
 
     # ------------------------------------------------------------------
     # Features
