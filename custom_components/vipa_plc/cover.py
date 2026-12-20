@@ -38,6 +38,9 @@ from .plc_client import PLCClient
 
 _LOGGER = logging.getLogger(__name__)
 
+# Extra travel (fraction of the full travel time) when driving to 0 or 100.
+END_POSITION_OVERRUN = 0.2
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -253,8 +256,21 @@ class VipaCover(CoverEntity, RestoreEntity):
                 travel_time = self._travel_time_down
                 remaining_fraction = (start_pos - target) / 100.0
 
-            # Guard: if already at target skip travel
-            if remaining_fraction <= 0:
+            is_end_position = target in (0, 100)
+
+            if is_end_position:
+                # The estimated position drifts (slats compress at the bottom,
+                # motor start delay, up/down speed differ). Towards an end
+                # position the motor's limit switch stops it anyway, so run
+                # longer than computed. If HA already believes it is at the
+                # end, run a full travel so a repeated "open"/"close"
+                # recalibrates a cover that stopped short.
+                if remaining_fraction <= 0:
+                    remaining_fraction = 1.0
+                remaining_fraction += END_POSITION_OVERRUN
+            elif remaining_fraction <= 0:
+                # Already at an intermediate target: release held bits, done.
+                await self._stop_movement()
                 self._current_position = target
                 self._travel_direction = None
                 self._travel_start_time = None
@@ -277,19 +293,14 @@ class VipaCover(CoverEntity, RestoreEntity):
                 await asyncio.sleep(step)
                 elapsed += step
 
-                # Update intermediate position
+                # Update intermediate position (real speed, clamped at target,
+                # so the overrun towards an end position shows as "arrived")
                 if travel_time and travel_time > 0:
-                    travelled_fraction = elapsed / total_sleep
+                    delta = int(elapsed / travel_time * 100)
                     if self._travel_direction == "open":
-                        self._current_position = min(
-                            target,
-                            start_pos + int(travelled_fraction * (target - start_pos))
-                        )
+                        self._current_position = min(target, start_pos + delta)
                     else:
-                        self._current_position = max(
-                            target,
-                            start_pos - int(travelled_fraction * (start_pos - target))
-                        )
+                        self._current_position = max(target, start_pos - delta)
                     self.async_write_ha_state()
 
             # Send stop when travel complete
