@@ -17,6 +17,7 @@ from .const import (
     CONF_SLOT,
     DEFAULT_POLL_INTERVAL,
     DOMAIN,
+    LEGACY_DEFAULT_POLL_INTERVAL,
 )
 from .coordinator import VipaPlcCoordinator
 from .plc_client import PLCClient, PLCConnectionError
@@ -75,6 +76,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # persisted to .storage before the reload is triggered.
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
+    return True
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Move entries that still use the old default poll interval to the new one."""
+    if entry.version == 1 and entry.minor_version < 2:
+        data = dict(entry.data)
+        if data.get(CONF_POLL_INTERVAL) == LEGACY_DEFAULT_POLL_INTERVAL:
+            data[CONF_POLL_INTERVAL] = DEFAULT_POLL_INTERVAL
+        hass.config_entries.async_update_entry(entry, data=data, minor_version=2)
     return True
 
 

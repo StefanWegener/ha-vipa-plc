@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Iterable, Iterator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,6 +64,32 @@ class PLCConnectionError(Exception):
 
 class PLCCommunicationError(Exception):
     """Raised when a read or write operation fails."""
+
+
+# One S7-300 response carries at most 222 data bytes (PDU 240)
+_MAX_READ_BYTES = 200
+_MAX_GAP_BYTES = 32
+
+
+def _group_reads(
+    parsed: Iterable[tuple[str, S7Address]],
+) -> Iterator[tuple[int, int, int, list[tuple[str, S7Address]]]]:
+    """Group addresses into (db_number, start_byte, size, members) requests."""
+    members: list[tuple[str, S7Address]] = []
+    for item in sorted(parsed, key=lambda p: (p[1].db_number, p[1].byte_index)):
+        if members:
+            first, last, addr = members[0][1], members[-1][1], item[1]
+            if (
+                addr.db_number != first.db_number
+                or addr.byte_index - last.byte_index > _MAX_GAP_BYTES
+                or addr.byte_index - first.byte_index >= _MAX_READ_BYTES
+            ):
+                yield first.db_number, first.byte_index, last.byte_index - first.byte_index + 1, members
+                members = []
+        members.append(item)
+    if members:
+        first, last = members[0][1], members[-1][1]
+        yield first.db_number, first.byte_index, last.byte_index - first.byte_index + 1, members
 
 
 class PLCClient:
@@ -181,6 +208,49 @@ class PLCClient:
                 raise PLCCommunicationError(f"Read failed for {addr}: {exc}") from exc
         _LOGGER.debug("Read %s = %s", addr, value)
         return bool(value)
+
+    def read_bools(self, addresses: Iterable[str]) -> dict[str, bool | None]:
+        """Read many bits with as few PLC requests as possible.
+
+        Neighbouring bytes of a data block are fetched together. The lock is
+        released between requests so switching commands are not held up.
+        A block that cannot be read yields None for its addresses.
+
+        Raises:
+            PLCCommunicationError: If the connection is lost.
+        """
+        result: dict[str, bool | None] = {}
+        parsed: list[tuple[str, S7Address]] = []
+        for address in addresses:
+            try:
+                parsed.append((address, self._resolve(address)))
+            except ValueError as exc:
+                _LOGGER.warning("Skipping invalid address: %s", exc)
+                result[address] = None
+
+        for db_number, start, size, members in _group_reads(parsed):
+            with self._lock:
+                if self._client is None:
+                    raise PLCCommunicationError("Read failed: not connected")
+                try:
+                    data = self._client.db_read(db_number, start, size)
+                except Snap7ConnectionError as exc:
+                    self._mark_disconnected()
+                    raise PLCCommunicationError(
+                        f"Read failed for DB{db_number} bytes {start}-{start + size - 1}: {exc}"
+                    ) from exc
+                except _SNAP7_ERRORS as exc:
+                    _LOGGER.warning(
+                        "Read error for DB%d bytes %d-%d: %s", db_number, start, start + size - 1, exc
+                    )
+                    data = None
+            for address, addr in members:
+                result[address] = (
+                    None
+                    if data is None
+                    else bool(data[addr.byte_index - start] >> addr.bit_index & 1)
+                )
+        return result
 
     def write_bool(self, address: str, value: bool) -> None:
         """Write a single boolean bit to the PLC.

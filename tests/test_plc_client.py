@@ -89,3 +89,37 @@ class TestPLCClientReadWrite:
             client.pulse_bool("DB2,X0.0", 0.1)
             mock_sleep.assert_called_once_with(0.1)
         assert mock_snap7_client.db_write.call_count == 2
+
+
+class TestReadBools:
+    def _client(self, mock: MagicMock) -> PLCClient:
+        mock.get_connected.return_value = True
+        client = PLCClient("10.0.0.1", 0, 2, 102)
+        client.connect()
+        return client
+
+    def test_groups_neighbouring_bytes(self, mock_snap7_client: MagicMock) -> None:
+        client = self._client(mock_snap7_client)
+        blocks = {2: bytearray([0b00000001, 0, 0b10000000]), 3: bytearray([0b00100000])}
+        mock_snap7_client.db_read.side_effect = lambda db, start, size: blocks[db][:size]
+        result = client.read_bools({"DB2,X0.0", "DB2,X0.1", "DB2,X2.7", "DB3,X1.5"})
+        assert result == {"DB2,X0.0": True, "DB2,X0.1": False, "DB2,X2.7": True, "DB3,X1.5": True}
+        assert [c.args for c in mock_snap7_client.db_read.call_args_list] == [(2, 0, 3), (3, 1, 1)]
+
+    def test_splits_far_apart_and_long_ranges(self, mock_snap7_client: MagicMock) -> None:
+        client = self._client(mock_snap7_client)
+        mock_snap7_client.db_read.side_effect = lambda db, start, size: bytearray(size)
+        addresses = [f"DB2,X{b}.0" for b in range(0, 400, 20)] + ["DB2,X900.0"]
+        assert len(client.read_bools(addresses)) == len(addresses)
+        reads = [c.args for c in mock_snap7_client.db_read.call_args_list]
+        assert all(size <= 200 for _, _, size in reads)
+        assert reads[-1] == (2, 900, 1)
+
+    def test_invalid_address_does_not_stop_the_rest(self, mock_snap7_client: MagicMock) -> None:
+        client = self._client(mock_snap7_client)
+        mock_snap7_client.db_read.return_value = bytearray([1])
+        assert client.read_bools(["quatsch", "DB2,X0.0"]) == {"quatsch": None, "DB2,X0.0": True}
+
+    def test_not_connected(self) -> None:
+        with pytest.raises(PLCCommunicationError):
+            PLCClient("10.0.0.1", 0, 2, 102).read_bools(["DB2,X0.0"])

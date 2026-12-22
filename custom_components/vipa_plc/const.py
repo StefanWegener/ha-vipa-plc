@@ -13,7 +13,8 @@ CONF_POLL_INTERVAL = "poll_interval"
 DEFAULT_PORT = 102
 DEFAULT_RACK = 0
 DEFAULT_SLOT = 2
-DEFAULT_POLL_INTERVAL = 5  # seconds
+DEFAULT_POLL_INTERVAL = 1  # seconds
+LEGACY_DEFAULT_POLL_INTERVAL = 5  # default up to v2.3.3, migrated to the new default
 
 # Options keys
 CONF_ENTITIES = "entities"
@@ -43,5 +44,6 @@ CONF_HOLD_MODE = "hold_mode"
 
 # Defaults for entities
 DEFAULT_PULSE_DURATION = 0.5
+STATE_CONFIRM_TIMEOUT = 3.0  # seconds to wait for the PLC feedback after a pulse
 DEFAULT_INVERT = False
 DEFAULT_HOLD_MODE = False

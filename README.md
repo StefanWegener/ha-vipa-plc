@@ -47,7 +47,7 @@ DB10,X4.3   → DB 10, byte 4, bit 3
 | Port          | 102      | ISO-on-TCP port (S7 default)        |
 | Rack          | 0        | PLC rack number                     |
 | Slot          | 2        | PLC slot number (CPU slot)          |
-| Poll interval | 5        | Sensor update interval in seconds   |
+| Poll interval | 1        | Sensor update interval in seconds   |
 
 ## Adding Entities
 
