@@ -5,6 +5,7 @@ import logging
 import threading
 import time
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,22 +41,16 @@ import snap7.util
 
 from .address import S7Address, parse_address
 
-# snap7 raises RuntimeError or OSError on most failures.
-# Newer versions of snap7 (≥ 1.4) introduce S7ConnectionError (a subclass of
-# RuntimeError) specifically for broken TCP sessions (invalid TPKT/COTP frames).
-# We import it defensively so the integration works with older snap7 builds too.
+# The C based snap7 raises RuntimeError or OSError. The pure Python snap7 (which
+# pip builds on Home Assistant OS) raises S7Error, a plain Exception, for
+# timeouts and protocol errors as well.
 try:
-    from snap7.error import S7ConnectionError as _Snap7ConnectionError  # type: ignore[attr-defined]
+    from snap7.error import S7Error as _S7Error  # type: ignore[attr-defined]
 except (ImportError, AttributeError):
-    try:
-        from snap7.exceptions import Snap7Exception as _Snap7ConnectionError  # type: ignore[assignment]
-    except (ImportError, AttributeError):
-        _Snap7ConnectionError = RuntimeError  # type: ignore[assignment,misc]
-
-Snap7ConnectionError = _Snap7ConnectionError
+    _S7Error = RuntimeError  # type: ignore[assignment,misc]
 
 # Tuple of all snap7 exception types treated as communication failures
-_SNAP7_ERRORS = (RuntimeError, OSError, Snap7ConnectionError)
+_SNAP7_ERRORS = (RuntimeError, OSError, _S7Error)
 
 
 class PLCConnectionError(Exception):
@@ -113,6 +108,11 @@ class PLCClient:
         Raises:
             PLCConnectionError: If the connection cannot be established.
         """
+        with self._lock:
+            self._connect_locked()
+
+    def _connect_locked(self) -> None:
+        """Open a fresh connection; the caller holds the lock."""
         _LOGGER.debug(
             "Connecting to PLC at %s:%d (rack=%d, slot=%d)",
             self._host,
@@ -120,44 +120,37 @@ class PLCClient:
             self._rack,
             self._slot,
         )
+        self._drop_connection()  # the PLC only offers a few connections
+        client = snap7.client.Client()
         try:
-            self._client = snap7.client.Client()
-            self._client.connect(self._host, self._rack, self._slot, self._port)
+            client.connect(self._host, self._rack, self._slot, self._port)
         except _SNAP7_ERRORS as exc:
-            _LOGGER.error(
-                "Failed to connect to PLC at %s:%d – %s",
-                self._host,
-                self._port,
-                exc,
-            )
             raise PLCConnectionError(
                 f"Cannot connect to PLC at {self._host}:{self._port}: {exc}"
             ) from exc
 
-        if not self._client.get_connected():
+        if not client.get_connected():
             raise PLCConnectionError(
                 f"Connection to PLC at {self._host}:{self._port} reported success "
                 "but client is not connected"
             )
 
+        self._client = client
         _LOGGER.debug("Connected to PLC at %s:%d", self._host, self._port)
 
     def disconnect(self) -> None:
         """Disconnect from the PLC."""
-        if self._client is None:
-            return
-        try:
-            self._client.disconnect()
-        except _SNAP7_ERRORS:
-            pass
+        with self._lock:
+            self._drop_connection()
         _LOGGER.debug("Disconnected from PLC at %s:%d", self._host, self._port)
 
     def is_connected(self) -> bool:
         """Return True if the client currently has an active connection."""
-        if self._client is None:
+        client = self._client
+        if client is None:
             return False
         try:
-            return bool(self._client.get_connected())
+            return bool(client.get_connected())
         except _SNAP7_ERRORS:
             return False
 
@@ -169,15 +162,36 @@ class PLCClient:
         """Parse and return an S7Address, raising PLCCommunicationError on failure."""
         return parse_address(address)
 
-    def _mark_disconnected(self) -> None:
-        """Tear down the snap7 client so is_connected() returns False on next check."""
-        if self._client is not None:
+    def _drop_connection(self) -> None:
+        """Close the connection so is_connected() returns False; the caller holds the lock."""
+        client, self._client = self._client, None
+        if client is not None:
             try:
-                self._client.disconnect()
+                client.disconnect()
             except Exception:  # noqa: BLE001
                 pass
-            self._client = None
-        _LOGGER.debug("PLC connection marked as disconnected after communication error")
+
+    def _read_block(self, db_number: int, start: int, size: int) -> bytearray:
+        """Read bytes; the caller holds the lock and handles errors."""
+        data = self._client.db_read(db_number, start, size)
+        if len(data) != size:
+            raise PLCCommunicationError(f"expected {size} bytes, got {len(data)}")
+        return data
+
+    @contextmanager
+    def _exchange(self, action: str) -> Iterator[None]:
+        """Drop the connection if a request fails for any reason.
+
+        S7 answers arrive in order. After a failed request the answer may still
+        be on its way and would be taken for the answer to the next request, so
+        door contacts would show the bits of other data. Only a new connection
+        is safe.
+        """
+        try:
+            yield
+        except Exception as exc:
+            self._drop_connection()
+            raise PLCCommunicationError(f"{action} failed: {exc}") from exc
 
     def read_bool(self, address: str) -> bool:
         """Read a single boolean bit from the PLC.
@@ -196,28 +210,21 @@ class PLCClient:
         with self._lock:
             if self._client is None:
                 raise PLCCommunicationError(f"Read failed for {addr}: not connected")
-            try:
-                data = self._client.db_read(addr.db_number, addr.byte_index, 1)
-                value = snap7.util.get_bool(data, 0, addr.bit_index)
-            except Snap7ConnectionError as exc:
-                _LOGGER.warning("Connection lost during read of %s: %s – marking disconnected", addr, exc)
-                self._mark_disconnected()
-                raise PLCCommunicationError(f"Read failed for {addr}: {exc}") from exc
-            except _SNAP7_ERRORS as exc:
-                _LOGGER.error("Read error for %s: %s", addr, exc)
-                raise PLCCommunicationError(f"Read failed for {addr}: {exc}") from exc
+            with self._exchange(f"Read of {addr}"):
+                data = self._read_block(addr.db_number, addr.byte_index, 1)
+        value = bool(data[0] >> addr.bit_index & 1)
         _LOGGER.debug("Read %s = %s", addr, value)
-        return bool(value)
+        return value
 
     def read_bools(self, addresses: Iterable[str]) -> dict[str, bool | None]:
         """Read many bits with as few PLC requests as possible.
 
         Neighbouring bytes of a data block are fetched together. The lock is
         released between requests so switching commands are not held up.
-        A block that cannot be read yields None for its addresses.
+        An invalid address yields None.
 
         Raises:
-            PLCCommunicationError: If the connection is lost.
+            PLCCommunicationError: If a request fails; the connection is then closed.
         """
         result: dict[str, bool | None] = {}
         parsed: list[tuple[str, S7Address]] = []
@@ -232,28 +239,14 @@ class PLCClient:
             with self._lock:
                 if self._client is None:
                     raise PLCCommunicationError("Read failed: not connected")
-                try:
-                    data = self._client.db_read(db_number, start, size)
-                except Snap7ConnectionError as exc:
-                    self._mark_disconnected()
-                    raise PLCCommunicationError(
-                        f"Read failed for DB{db_number} bytes {start}-{start + size - 1}: {exc}"
-                    ) from exc
-                except _SNAP7_ERRORS as exc:
-                    _LOGGER.warning(
-                        "Read error for DB%d bytes %d-%d: %s", db_number, start, start + size - 1, exc
-                    )
-                    data = None
+                with self._exchange(f"Read of DB{db_number} bytes {start}-{start + size - 1}"):
+                    data = self._read_block(db_number, start, size)
             for address, addr in members:
-                result[address] = (
-                    None
-                    if data is None
-                    else bool(data[addr.byte_index - start] >> addr.bit_index & 1)
-                )
+                result[address] = bool(data[addr.byte_index - start] >> addr.bit_index & 1)
         return result
 
     def write_bool(self, address: str, value: bool) -> None:
-        """Write a single boolean bit to the PLC.
+        """Write a single boolean bit to the PLC, reconnecting first if necessary.
 
         Args:
             address: S7 address string e.g. ``DB12,X6.0``.
@@ -266,18 +259,14 @@ class PLCClient:
         _LOGGER.debug("Writing bit %s = %s", addr, value)
         with self._lock:
             if self._client is None:
-                raise PLCCommunicationError(f"Write failed for {addr}: not connected")
-            try:
-                data = self._client.db_read(addr.db_number, addr.byte_index, 1)
+                try:
+                    self._connect_locked()
+                except PLCConnectionError as exc:
+                    raise PLCCommunicationError(f"Write of {addr} failed: {exc}") from exc
+            with self._exchange(f"Write of {addr}"):
+                data = self._read_block(addr.db_number, addr.byte_index, 1)
                 snap7.util.set_bool(data, 0, addr.bit_index, value)
                 self._client.db_write(addr.db_number, addr.byte_index, data)
-            except Snap7ConnectionError as exc:
-                _LOGGER.warning("Connection lost during write of %s: %s – marking disconnected", addr, exc)
-                self._mark_disconnected()
-                raise PLCCommunicationError(f"Write failed for {addr}: {exc}") from exc
-            except _SNAP7_ERRORS as exc:
-                _LOGGER.error("Write error for %s: %s", addr, exc)
-                raise PLCCommunicationError(f"Write failed for {addr}: {exc}") from exc
         _LOGGER.debug("Wrote %s = %s", addr, value)
 
     def pulse_bool(self, address: str, duration: float) -> None:
